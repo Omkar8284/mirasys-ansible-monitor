@@ -1,0 +1,193 @@
+---
+# ═══════════════════════════════════════════════════════════════
+# PLAY 1 — Collect data from all Windows servers in parallel
+# ═══════════════════════════════════════════════════════════════
+- name: Mirasys Monitoring - Collect
+  hosts: all
+  gather_facts: no
+  strategy: free
+  ignore_unreachable: yes
+
+  vars:
+    ansible_winrm_operation_timeout_sec: 120
+    ansible_winrm_read_timeout_sec: 150
+    win_async_startup_timeout: 60
+
+  tasks:
+
+  - name: Check WinRM connectivity
+    win_ping:
+
+  - name: Check Mirasys Services
+    win_shell: |
+      $services = @(
+        "DVRServer",
+        "SMServer",
+        "WDServer",
+        "ADVExportService",
+        "ADVIncidentReporting",
+        "ADVStorageLocker"
+      )
+      $result = @{}
+      foreach ($svc in $services) {
+        $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
+        if ($s) { $result[$svc] = $s.Status.ToString() }
+        else     { $result[$svc] = "NOT_FOUND" }
+      }
+      $sql = Get-Service *SQLEXPRESS* | Select-Object Name, Status
+      $output = @{
+        Services  = $result
+        SQLServer = $sql
+      }
+      $output | ConvertTo-Json -Depth 3
+    register: service_output
+    ignore_errors: yes
+
+  - name: Check Recording Status
+    win_shell: |
+      $paths = @(
+        "D:\dvr\materials",
+        "E:\dvr\materials",
+        "G:\dvr\materials",
+        "P:\dvr\materials"
+      )
+      $latest = $null
+      foreach ($p in $paths) {
+        if (Test-Path $p) {
+          $f = Get-ChildItem $p -Filter *.dat -ErrorAction SilentlyContinue |
+               Sort-Object LastWriteTime -Descending |
+               Select-Object -First 1
+          if ($f) {
+            if ($latest -eq $null -or $f.LastWriteTime -gt $latest.LastWriteTime) {
+              $latest = $f
+            }
+          }
+        }
+      }
+      if ($latest -eq $null) {
+        $result = @{
+          RecordingStatus   = "NO RECORDING FILE FOUND"
+          LastRecordingFile = "N/A"
+          FileLocation      = "N/A"
+          LastWriteTime     = "N/A"
+        }
+      } else {
+        $mins = (New-TimeSpan $latest.LastWriteTime (Get-Date)).TotalMinutes
+        if ($mins -lt 10) {
+          $status = "RECORDING WORKING"
+        } else {
+          $status = "RECORDING MAY BE STOPPED"
+        }
+        $result = @{
+          RecordingStatus   = $status
+          LastRecordingFile = $latest.Name
+          FileLocation      = $latest.FullName
+          LastWriteTime     = $latest.LastWriteTime.ToString("dd-MM-yyyy HH:mm:ss")
+        }
+      }
+      $result | ConvertTo-Json
+    register: recording_output
+    ignore_errors: yes
+
+  - name: Check Log Errors
+    win_shell: |
+      $logPaths = @(
+        "C:\Program Files\DVMS\DVR\logs",
+        "C:\Program Files\DVMS\SystemManagement\logs"
+      )
+      $keywords = @(
+        "error", "fail", "lost signal", "disk full",
+        "database", "connection lost", "timeout",
+        "stream", "camera lost"
+      )
+      $errors = @()
+      foreach ($p in $logPaths) {
+        if (Test-Path $p) {
+          $logs = Get-ChildItem $p -Filter *.log |
+                  Sort-Object LastWriteTime -Descending |
+                  Select-Object -First 3
+          foreach ($l in $logs) {
+            $found = Select-String -Path $l.FullName -Pattern $keywords -SimpleMatch
+            foreach ($m in $found) {
+              $errors += @{
+                LogFile = $l.Name
+                Message = $m.Line
+              }
+            }
+          }
+        }
+      }
+      $result = @{
+        ErrorCount = $errors.Count
+        Errors     = $errors
+      }
+      $result | ConvertTo-Json -Depth 4
+    register: log_output
+    ignore_errors: yes
+
+  - name: Check Drive Existence
+    win_shell: |
+      $drives = @("D:", "E:", "G:", "P:")
+      $out = @{}
+      foreach ($d in $drives) {
+        $out[$d] = (Test-Path $d).ToString()
+      }
+      $out | ConvertTo-Json
+    register: drive_output
+    ignore_errors: yes
+
+
+# ═══════════════════════════════════════════════════════════════
+# PLAY 2 — Generate report on localhost (runs ONCE after Play 1)
+# ═══════════════════════════════════════════════════════════════
+- name: Mirasys Monitoring - Generate Report
+  hosts: localhost
+  gather_facts: no
+
+  tasks:
+
+  - name: Ensure reports folder exists
+    file:
+      path: /home/rfsl/shubham/reports
+      state: directory
+      mode: '0755'
+
+  - name: Set report timestamp
+    set_fact:
+      report_timestamp: "{{ now(utc=False, fmt='%Y-%m-%d %H:%M:%S') }}"
+      report_filename:  "{{ now(utc=False, fmt='%Y-%m-%d_%H-%M-%S') }}"
+
+  - name: Build raw JSON report
+    copy:
+      dest: "/home/rfsl/shubham/reports/.raw_{{ report_filename }}.json"
+      content: |
+        {
+          "timestamp": "{{ report_timestamp }}",
+          "total_hosts": {{ groups['all'] | length }},
+          "servers": [
+        {% for host in groups['all'] %}
+            {
+              "server":    "{{ host }}",
+              "hostname":  "{{ hostvars[host].get('hostname', 'N/A') }}",
+              "location":  "{{ hostvars[host].get('location', 'N/A') }}",
+              "reachable": {{ 'true' if hostvars[host].get('service_output') is defined else 'false' }},
+              "services":  {{ hostvars[host].service_output.stdout  | default('{}') | trim }},
+              "recording": {{ hostvars[host].recording_output.stdout | default('{}') | trim }},
+              "logs":      {{ hostvars[host].log_output.stdout       | default('{}') | trim }},
+              "drives":    {{ hostvars[host].drive_output.stdout     | default('{}') | trim }}
+            }{% if not loop.last %},{% endif %}
+
+        {% endfor %}
+          ]
+        }
+
+  - name: Pretty-print JSON report
+    shell: >
+      python3 -m json.tool
+      /home/rfsl/shubham/reports/.raw_{{ report_filename }}.json
+      > /home/rfsl/shubham/reports/mirasys_status_{{ report_filename }}.json
+      && rm -f /home/rfsl/shubham/reports/.raw_{{ report_filename }}.json
+
+  - name: Show report location
+    debug:
+      msg: "Report saved to: /home/rfsl/shubham/reports/mirasys_status_{{ report_filename }}.json"
